@@ -65,6 +65,30 @@ export function cn(...classes: (string | boolean | undefined | null)[]): string 
   return classes.filter(Boolean).join(' ')
 }
 
+// textarea에서 Ctrl+B 핸들러 — 선택 영역을 **로 감싸거나 해제
+export function handleBoldKeydown(
+  e: React.KeyboardEvent<HTMLTextAreaElement>,
+  value: string,
+  onChange: (newValue: string) => void
+) {
+  if (!((e.ctrlKey || e.metaKey) && e.key === 'b')) return
+  e.preventDefault()
+  const el = e.currentTarget
+  const { selectionStart: start, selectionEnd: end } = el
+  if (start === end) return
+
+  const selected = value.slice(start, end)
+  const isBold = selected.startsWith('**') && selected.endsWith('**')
+  const replacement = isBold ? selected.slice(2, -2) : `**${selected}**`
+  const newValue = value.slice(0, start) + replacement + value.slice(end)
+  onChange(newValue)
+
+  requestAnimationFrame(() => {
+    const newEnd = isBold ? end - 4 : end + 4
+    el.setSelectionRange(start, newEnd)
+  })
+}
+
 // AI 응답에서 마크다운 기호 제거 (**, *, ##, # 등)
 export function stripMarkdown(text: string): string {
   return text

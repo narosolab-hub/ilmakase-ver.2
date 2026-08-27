@@ -21,6 +21,8 @@ import MobileFullEditor from './MobileFullEditor'
 import { useRouter } from 'next/navigation'
 import { useToast } from '@/contexts/ToastContext'
 import { useConfirm } from '@/contexts/ConfirmContext'
+import { renderBoldText } from '@/lib/richText'
+import { handleBoldKeydown } from '@/lib/utils'
 
 const GUEST_DRAFT_KEY = 'ilmakase_guest_draft'
 
@@ -621,6 +623,26 @@ export default function DailyLogEditor({ targetDate, onSave }: DailyLogEditorPro
     }
   }
 
+  const calcCompletionRate = (tasks: ReturnType<typeof parseAllTasks>) => {
+    const normalizeStr = (s: string) => s.replace(/\s+/g, '')
+    const totalProgress = tasks.reduce((sum, t) => {
+      const exactKey = `${t.project_name}:${t.content}`
+      const cached = localStatusCache.current.get(exactKey) ?? (() => {
+        const normalized = normalizeStr(t.content)
+        for (const [key, value] of localStatusCache.current) {
+          const colonIdx = key.indexOf(':')
+          if (key.substring(0, colonIdx) === t.project_name && normalizeStr(key.substring(colonIdx + 1)) === normalized) return value
+        }
+        return undefined
+      })()
+      if (cached) return sum + (cached.progress ?? 0)
+      const existing = workLogs.find(wl => wl.content === t.content && wl.keywords?.includes(t.project_name))
+        ?? workLogs.find(wl => wl.keywords?.includes(t.project_name) && normalizeStr(wl.content) === normalizeStr(t.content))
+      return sum + (existing?.progress ?? 0)
+    }, 0)
+    return tasks.length > 0 ? totalProgress / tasks.length : 0
+  }
+
   const handleDeleteTask = async (task: TaskWithDB) => {
     if (!task.workLogId) return
     const ok = await confirm({ message: '이 업무를 삭제하시겠습니까?', variant: 'danger' })
@@ -633,7 +655,8 @@ export default function DailyLogEditor({ targetDate, onSave }: DailyLogEditorPro
       const newText = newLines.join('\n')
       setText(newText)
       setSelectedTask(null)
-      await saveLog(newText, parseAllTasks(newText).length, 0)
+      const remainingTasks = parseAllTasks(newText)
+      await saveLog(newText, remainingTasks.length, calcCompletionRate(remainingTasks))
     } catch (err) {
       console.error('업무 삭제 실패:', err)
       toast.error('삭제에 실패했습니다.')
@@ -654,7 +677,8 @@ export default function DailyLogEditor({ targetDate, onSave }: DailyLogEditorPro
       const newText = newLines.join('\n')
       setText(newText)
       setSelectedTask(null)
-      await saveLog(newText, parseAllTasks(newText).length, 0)
+      const remainingTasks = parseAllTasks(newText)
+      await saveLog(newText, remainingTasks.length, calcCompletionRate(remainingTasks))
 
       // 3. 대상 날짜 daily_log에 줄 추가
       const supabase = createClient()
@@ -737,13 +761,13 @@ export default function DailyLogEditor({ targetDate, onSave }: DailyLogEditorPro
         return undefined
       }
 
-      const completedCount = tasks.filter(t => {
+      const totalProgress = tasks.reduce((sum, t) => {
         const cached = findCached(t.content, t.project_name)
-        if (cached) return cached.isCompleted
+        if (cached) return sum + (cached.progress ?? 0)
         const existing = findWorkLog(t.content, t.project_name)
-        return existing?.isCompleted ?? false
-      }).length
-      const completionRate = tasks.length > 0 ? (completedCount / tasks.length) * 100 : 0
+        return sum + (existing?.progress ?? 0)
+      }, 0)
+      const completionRate = tasks.length > 0 ? totalProgress / tasks.length : 0
 
       const uniqueProjectNames = [...new Set(tasks.map(t => t.project_name))]
 
@@ -1330,6 +1354,7 @@ export default function DailyLogEditor({ targetDate, onSave }: DailyLogEditorPro
                             <textarea
                               value={editMemoText}
                               onChange={e => { setEditMemoText(e.target.value); e.target.style.height = 'auto'; e.target.style.height = e.target.scrollHeight + 'px' }}
+                              onKeyDown={e => handleBoldKeydown(e, editMemoText, setEditMemoText)}
                               ref={el => { if (el) { el.style.height = 'auto'; el.style.height = el.scrollHeight + 'px' } }}
                               rows={1}
                               autoFocus
@@ -1343,7 +1368,7 @@ export default function DailyLogEditor({ targetDate, onSave }: DailyLogEditorPro
                         ) : (
                           <>
                             <p className={`text-xs text-gray-500 whitespace-pre-wrap leading-relaxed ${!isExpanded && isLong ? 'line-clamp-3' : ''}`}>
-                              {memo.content}
+                              {renderBoldText(memo.content)}
                             </p>
                             {isLong && (
                               <button
@@ -1365,6 +1390,7 @@ export default function DailyLogEditor({ targetDate, onSave }: DailyLogEditorPro
                       <textarea
                         value={newMemoText}
                         onChange={e => { setNewMemoText(e.target.value); e.target.style.height = 'auto'; e.target.style.height = e.target.scrollHeight + 'px' }}
+                        onKeyDown={e => handleBoldKeydown(e, newMemoText, setNewMemoText)}
                         rows={1}
                         autoFocus
                         placeholder="메모를 입력하세요..."
@@ -1673,7 +1699,7 @@ export default function DailyLogEditor({ targetDate, onSave }: DailyLogEditorPro
                       <svg className="w-3 h-3 mt-0.5 flex-shrink-0 text-gray-300" fill="none" viewBox="0 0 24 24" stroke="currentColor">
                         <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M7 8h10M7 12h4m1 8l-4-4H5a2 2 0 01-2-2V6a2 2 0 012-2h14a2 2 0 012 2v8a2 2 0 01-2 2h-3l-4 4z" />
                       </svg>
-                      <p className="flex-1 text-xs text-gray-500 leading-relaxed">{memo.content}</p>
+                      <p className="flex-1 text-xs text-gray-500 leading-relaxed">{renderBoldText(memo.content)}</p>
                       <button
                         onClick={() => handleDeleteBacklogMemo(item, memo.id)}
                         className="opacity-0 group-hover:opacity-100 flex-shrink-0 text-gray-300 hover:text-red-400 transition-all"
@@ -1855,6 +1881,7 @@ export default function DailyLogEditor({ targetDate, onSave }: DailyLogEditorPro
                       value={thinkingDraft[item.id as keyof ThinkingAnswers] ?? ''}
                       onChange={(e) => setThinkingDraft(prev => ({ ...prev, [item.id]: e.target.value }))}
                       onBlur={(e) => handleSaveThinkingAnswer(item.id, e.target.value)}
+                      onKeyDown={(e) => handleBoldKeydown(e, thinkingDraft[item.id as keyof ThinkingAnswers] ?? '', (v) => setThinkingDraft(prev => ({ ...prev, [item.id]: v })))}
                       rows={2}
                       placeholder="생각을 적어보세요..."
                       className="w-full text-xs p-2 border border-gray-200 rounded-lg resize-none outline-none focus:border-primary-400 bg-white transition-colors"

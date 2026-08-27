@@ -5,20 +5,27 @@ import { createClient } from '@/lib/supabase/client'
 import { useAuth } from './useAuth'
 import { dataCache, cacheKeys } from '@/lib/cache'
 import { mapWorkLog, mapWorkLogToDB, type WorkLog } from '@/lib/mappers'
+import { getKSTDate } from '@/lib/utils'
 import type { Project } from '@/types'
+
+export interface ProjectStats {
+  totalTasks: number
+  completedTasks: number
+  completionRate: number
+  overdueCount: number    // 마감 지난 미완료 업무
+  incompleteCount: number // 미완료 업무 (백로그 제외)
+}
 
 export interface ProjectWithWorkLogs {
   project: Project | null // null = 미분류
-  workLogs: WorkLog[]
-  stats: {
-    totalTasks: number
-    completedTasks: number
-    completionRate: number
-  }
+  workLogs: WorkLog[]     // 이미 dedup된 목록 (같은 content → 최신 날짜만)
+  stats: ProjectStats
 }
 
-// 고유 업무 기준 stats 계산 (같은 content → 최신 날짜의 상태만 반영)
-function calcUniqueStats(logs: WorkLog[]) {
+/**
+ * carry-over로 중복된 업무를 제거: 같은 content → 가장 최신 work_date 1건만 남김
+ */
+function deduplicateWorkLogs(logs: WorkLog[]): WorkLog[] {
   const uniqueByContent = new Map<string, WorkLog>()
   for (const wl of logs) {
     const existing = uniqueByContent.get(wl.content)
@@ -26,12 +33,20 @@ function calcUniqueStats(logs: WorkLog[]) {
       uniqueByContent.set(wl.content, wl)
     }
   }
-  const uniqueLogs = Array.from(uniqueByContent.values())
-  const completedTasks = uniqueLogs.filter(l => l.isCompleted).length
+  return Array.from(uniqueByContent.values())
+}
+
+function calcStats(logs: WorkLog[]): ProjectStats {
+  const today = getKSTDate()
+  const completedTasks = logs.filter(l => l.isCompleted).length
+  const overdueCount = logs.filter(l => !l.isCompleted && l.dueDate && l.dueDate < today).length
+  const incompleteCount = logs.filter(l => !l.isCompleted && l.status !== 'backlog').length
   return {
-    totalTasks: uniqueLogs.length,
+    totalTasks: logs.length,
     completedTasks,
-    completionRate: uniqueLogs.length > 0 ? Math.round((completedTasks / uniqueLogs.length) * 100) : 0,
+    completionRate: logs.length > 0 ? Math.round((completedTasks / logs.length) * 100) : 0,
+    overdueCount,
+    incompleteCount,
   }
 }
 
@@ -60,7 +75,6 @@ export function useProjectWorkLogs() {
       if (!cached) setLoading(true)
       const supabase = createClient()
 
-      // 프로젝트와 work_logs를 병렬 조회
       const [projectsRes, workLogsRes] = await Promise.all([
         supabase
           .from('projects')
@@ -84,36 +98,26 @@ export function useProjectWorkLogs() {
       const groupedByProject = new Map<string | null, WorkLog[]>()
       for (const wl of allWorkLogs) {
         const key = wl.projectId
-        if (!groupedByProject.has(key)) {
-          groupedByProject.set(key, [])
-        }
+        if (!groupedByProject.has(key)) groupedByProject.set(key, [])
         groupedByProject.get(key)!.push(wl)
       }
 
-      // 프로젝트별 데이터 구성
       const result: ProjectWithWorkLogs[] = []
 
       for (const project of projects) {
-        const logs = groupedByProject.get(project.id) || []
-        result.push({
-          project,
-          workLogs: logs,
-          stats: calcUniqueStats(logs),
-        })
+        const raw = groupedByProject.get(project.id) || []
+        // carry-over 중복 제거: 같은 content → 최신 날짜의 1건만
+        const unique = deduplicateWorkLogs(raw)
+        result.push({ project, workLogs: unique, stats: calcStats(unique) })
         groupedByProject.delete(project.id)
       }
 
-      // 미분류 업무 (project_id가 null이거나 매칭 안 되는 것들)
+      // 미분류 (project_id가 없거나 매칭 안 된 것들)
       const uncategorized: WorkLog[] = []
-      for (const [, logs] of groupedByProject) {
-        uncategorized.push(...logs)
-      }
+      for (const [, logs] of groupedByProject) uncategorized.push(...logs)
       if (uncategorized.length > 0) {
-        result.push({
-          project: null,
-          workLogs: uncategorized,
-          stats: calcUniqueStats(uncategorized),
-        })
+        const unique = deduplicateWorkLogs(uncategorized)
+        result.push({ project: null, workLogs: unique, stats: calcStats(unique) })
       }
 
       dataCache.set(cacheKey, result)
@@ -126,14 +130,9 @@ export function useProjectWorkLogs() {
     }
   }, [user])
 
-  useEffect(() => {
-    fetchAll()
-  }, [fetchAll])
+  useEffect(() => { fetchAll() }, [fetchAll])
 
-  const updateWorkLog = useCallback(async (
-    id: string,
-    updates: Partial<WorkLog>
-  ) => {
+  const updateWorkLog = useCallback(async (id: string, updates: Partial<WorkLog>) => {
     if (!user) throw new Error('로그인이 필요합니다')
 
     const supabase = createClient()
@@ -151,19 +150,12 @@ export function useProjectWorkLogs() {
 
     const mapped = mapWorkLog(data)
 
-    // 로컬 상태 업데이트
     setProjectWorkLogs(prev => prev.map(group => {
       const updatedLogs = group.workLogs.map(wl => wl.id === id ? mapped : wl)
-      return {
-        ...group,
-        workLogs: updatedLogs,
-        stats: calcUniqueStats(updatedLogs),
-      }
+      return { ...group, workLogs: updatedLogs, stats: calcStats(updatedLogs) }
     }))
 
-    // 캐시 무효화
     dataCache.invalidate(cacheKeys.projectWorkLogs(user.id))
-
     return mapped
   }, [user])
 
@@ -171,7 +163,6 @@ export function useProjectWorkLogs() {
     if (!user) throw new Error('로그인이 필요합니다')
 
     const supabase = createClient()
-
     const { error } = await supabase
       .from('work_logs')
       .delete()
@@ -180,26 +171,13 @@ export function useProjectWorkLogs() {
 
     if (error) throw error
 
-    // 로컬 상태 업데이트
     setProjectWorkLogs(prev => prev.map(group => {
       const filteredLogs = group.workLogs.filter(wl => wl.id !== id)
-      return {
-        ...group,
-        workLogs: filteredLogs,
-        stats: calcUniqueStats(filteredLogs),
-      }
+      return { ...group, workLogs: filteredLogs, stats: calcStats(filteredLogs) }
     }).filter(group => group.workLogs.length > 0 || group.project !== null))
 
-    // 캐시 무효화
     dataCache.invalidate(cacheKeys.projectWorkLogs(user.id))
   }, [user])
 
-  return {
-    projectWorkLogs,
-    loading,
-    initialLoadDone,
-    updateWorkLog,
-    deleteWorkLog,
-    reload: fetchAll,
-  }
+  return { projectWorkLogs, loading, initialLoadDone, updateWorkLog, deleteWorkLog, reload: fetchAll }
 }

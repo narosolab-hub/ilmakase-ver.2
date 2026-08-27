@@ -26,10 +26,12 @@ interface CalendarViewProps {
 
 interface DateStats {
   [date: string]: {
-    tasksCount: number
-    completionRate: number
+    totalProgress: number
+    taskCount: number
   }
 }
+
+const WEEK_DAYS = ['일', '월', '화', '수', '목', '금', '토']
 
 export default function CalendarView({ selectedDate, onDateSelect }: CalendarViewProps) {
   const { user } = useAuth()
@@ -37,12 +39,10 @@ export default function CalendarView({ selectedDate, onDateSelect }: CalendarVie
   const [dateStats, setDateStats] = useState<DateStats>({})
   const [holidayMap, setHolidayMap] = useState<Map<string, string>>(new Map())
 
-  // 공휴일 fetch (연도 단위 캐시)
   useEffect(() => {
     getHolidays(currentMonth.getFullYear()).then(h => setHolidayMap(buildHolidayMap(h)))
   }, [currentMonth.getFullYear()])
 
-  // 날짜별 통계 불러오기
   useEffect(() => {
     if (!user) return
 
@@ -52,22 +52,33 @@ export default function CalendarView({ selectedDate, onDateSelect }: CalendarVie
       const monthEnd = format(endOfMonth(currentMonth), 'yyyy-MM-dd')
 
       const { data } = await supabase
-        .from('daily_logs')
-        .select('log_date, parsed_tasks_count, completion_rate')
+        .from('work_logs')
+        .select('work_date, progress, is_completed, content, project_id')
         .eq('user_id', user.id)
-        .gte('log_date', monthStart)
-        .lte('log_date', monthEnd)
+        .gte('work_date', monthStart)
+        .lte('work_date', monthEnd)
+        .or('status.is.null,status.neq.backlog')
 
-      if (data) {
-        const stats: DateStats = {}
-        data.forEach(log => {
-          stats[log.log_date] = {
-            tasksCount: log.parsed_tasks_count ?? 0,
-            completionRate: log.completion_rate ?? 0,
-          }
-        })
-        setDateStats(stats)
+      if (!data) return
+
+      // carry-over 중복 제거: content+project_id 기준 최신 work_date 1건만
+      const uniqueMap = new Map<string, typeof data[0]>()
+      for (const log of data) {
+        const key = `${log.project_id ?? '__none__'}:${log.content}`
+        const existing = uniqueMap.get(key)
+        if (!existing || log.work_date > existing.work_date) {
+          uniqueMap.set(key, log)
+        }
       }
+
+      const stats: DateStats = {}
+      for (const log of uniqueMap.values()) {
+        const date = log.work_date
+        if (!stats[date]) stats[date] = { totalProgress: 0, taskCount: 0 }
+        stats[date].totalProgress += log.progress ?? 0
+        stats[date].taskCount += 1
+      }
+      setDateStats(stats)
     }
 
     fetchStats()
@@ -77,21 +88,45 @@ export default function CalendarView({ selectedDate, onDateSelect }: CalendarVie
   const monthEnd = endOfMonth(currentMonth)
   const calendarStart = startOfWeek(monthStart, { weekStartsOn: 0 })
   const calendarEnd = endOfWeek(monthEnd, { weekStartsOn: 0 })
-
   const days = eachDayOfInterval({ start: calendarStart, end: calendarEnd })
-  const weekDays = ['일', '월', '화', '수', '목', '금', '토']
 
   const goToPrevMonth = () => setCurrentMonth(subMonths(currentMonth, 1))
   const goToNextMonth = () => setCurrentMonth(addMonths(currentMonth, 1))
+
+  function getAvgProgress(dateStr: string) {
+    const s = dateStats[dateStr]
+    if (!s || s.taskCount === 0) return null
+    return s.totalProgress / s.taskCount
+  }
+
+  function getActivityClass(dateStr: string, isCurrentMonth: boolean) {
+    if (!isCurrentMonth) return 'text-gray-300'
+    const avg = getAvgProgress(dateStr)
+    if (avg === null) return 'text-gray-700 hover:bg-gray-100'
+    if (avg >= 80) return 'bg-primary-500 text-white font-medium hover:bg-primary-600'
+    if (avg >= 40) return 'bg-primary-300 text-white font-medium hover:bg-primary-400'
+    return 'bg-primary-100 text-primary-700 font-medium hover:bg-primary-200'
+  }
+
+  function getTooltip(dateStr: string, isCurrentMonth: boolean) {
+    const parts: string[] = []
+    const holidayName = isCurrentMonth ? holidayMap.get(dateStr) : undefined
+    if (holidayName) parts.push(`🎌 ${holidayName}`)
+    const s = dateStats[dateStr]
+    if (s && s.taskCount > 0) {
+      const avg = Math.round(s.totalProgress / s.taskCount)
+      parts.push(`${s.taskCount}개 업무 · 평균 ${avg}%`)
+    } else if (isCurrentMonth) {
+      parts.push('기록 없음')
+    }
+    return parts.length > 0 ? parts.join(' · ') : undefined
+  }
 
   return (
     <div>
       {/* 월 네비게이션 */}
       <div className="flex items-center justify-between mb-4">
-        <button
-          onClick={goToPrevMonth}
-          className="p-1.5 hover:bg-gray-100 rounded-lg transition"
-        >
+        <button onClick={goToPrevMonth} className="p-1.5 hover:bg-gray-100 rounded-lg transition">
           <svg className="w-5 h-5 text-gray-600" fill="none" viewBox="0 0 24 24" stroke="currentColor">
             <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M15 19l-7-7 7-7" />
           </svg>
@@ -99,10 +134,7 @@ export default function CalendarView({ selectedDate, onDateSelect }: CalendarVie
         <h2 className="text-sm font-semibold text-gray-900">
           {format(currentMonth, 'yyyy년 M월', { locale: ko })}
         </h2>
-        <button
-          onClick={goToNextMonth}
-          className="p-1.5 hover:bg-gray-100 rounded-lg transition"
-        >
+        <button onClick={goToNextMonth} className="p-1.5 hover:bg-gray-100 rounded-lg transition">
           <svg className="w-5 h-5 text-gray-600" fill="none" viewBox="0 0 24 24" stroke="currentColor">
             <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M9 5l7 7-7 7" />
           </svg>
@@ -110,12 +142,12 @@ export default function CalendarView({ selectedDate, onDateSelect }: CalendarVie
       </div>
 
       {/* 요일 헤더 */}
-      <div className="grid grid-cols-7 gap-1 mb-2">
-        {weekDays.map((day, i) => (
+      <div className="grid grid-cols-7 gap-1.5 mb-0.5">
+        {WEEK_DAYS.map((day, i) => (
           <div
             key={day}
-            className={`text-center text-xs font-medium py-1 ${
-              i === 0 ? 'text-red-500' : i === 6 ? 'text-blue-500' : 'text-gray-500'
+            className={`text-center text-[10px] font-medium py-0.5 ${
+              i === 0 ? 'text-red-500' : i === 6 ? 'text-blue-500' : 'text-gray-400'
             }`}
           >
             {day}
@@ -124,53 +156,53 @@ export default function CalendarView({ selectedDate, onDateSelect }: CalendarVie
       </div>
 
       {/* 날짜 그리드 */}
-      <div className="grid grid-cols-7 gap-1">
+      <div className="grid grid-cols-7 gap-1.5">
         {days.map((day) => {
           const dateStr = format(day, 'yyyy-MM-dd')
           const isSelected = isSameDay(day, parseISO(selectedDate))
           const isCurrentMonth = isSameMonth(day, currentMonth)
-          const stats = dateStats[dateStr]
-          const hasData = stats && stats.tasksCount > 0
           const holidayName = isCurrentMonth ? holidayMap.get(dateStr) : undefined
           const dow = day.getDay()
 
-          const textColor = !isCurrentMonth
-            ? 'text-gray-300'
+          const baseTextColor = !isCurrentMonth
+            ? ''
             : holidayName || dow === 0
               ? 'text-red-500'
               : dow === 6
                 ? 'text-blue-500'
-                : 'text-gray-700'
+                : ''
+
+          const activityClass = getActivityClass(dateStr, isCurrentMonth)
+          const hasActivity = getAvgProgress(dateStr) !== null
+          const textColorClass = hasActivity ? '' : baseTextColor
 
           return (
             <button
               key={dateStr}
               onClick={() => onDateSelect(dateStr)}
-              title={holidayName}
-              className={`
-                relative aspect-square flex flex-col items-center justify-center rounded-lg text-sm transition-all
-                ${isSelected ? 'bg-primary-500 text-white' : `${textColor} hover:bg-gray-100`}
-              `}
+              title={getTooltip(dateStr, isCurrentMonth)}
+              className={`aspect-square flex items-center justify-center text-[11px] transition-all rounded-md ${activityClass} ${textColorClass} ${isSelected ? 'ring-1 ring-primary-500 font-bold' : ''}`}
             >
-              <span className={isSelected ? 'font-bold' : ''}>
-                {format(day, 'd')}
-              </span>
-              {hasData && (
-                <div
-                  className={`absolute bottom-1 w-1.5 h-1.5 rounded-full ${
-                    isSelected
-                      ? 'bg-white'
-                      : stats.completionRate >= 80
-                        ? 'bg-emerald-500'
-                        : stats.completionRate >= 50
-                          ? 'bg-amber-500'
-                          : 'bg-gray-400'
-                  }`}
-                />
-              )}
+              {format(day, 'd')}
             </button>
           )
         })}
+      </div>
+
+      {/* 범례 */}
+      <div className="flex items-center gap-2.5 mt-2">
+        <span className="text-[10px] text-gray-400">진척도</span>
+        {[
+          { cls: 'bg-gray-100', label: '없음' },
+          { cls: 'bg-primary-100', label: '낮음' },
+          { cls: 'bg-primary-300', label: '보통' },
+          { cls: 'bg-primary-500', label: '높음' },
+        ].map(({ cls, label }) => (
+          <div key={label} className="flex items-center gap-0.5">
+            <div className={`w-2.5 h-2.5 rounded-sm ${cls}`} />
+            <span className="text-[10px] text-gray-400">{label}</span>
+          </div>
+        ))}
       </div>
     </div>
   )

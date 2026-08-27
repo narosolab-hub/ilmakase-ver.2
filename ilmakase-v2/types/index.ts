@@ -116,11 +116,20 @@ export interface Company {
   updated_at: string
 }
 
+// 프로젝트 폴더 타입
+export interface ProjectFolder {
+  id: string
+  name: string
+  sortOrder: number
+  createdAt: string
+}
+
 // 프로젝트 타입
 export interface Project {
   id: string
   user_id: string
   company_id: string | null        // 회사 연결 (경력기술서용)
+  folder_id: string | null         // 폴더 연결
   name: string
   description: string | null
   status: '진행중' | '완료' | '보류'
